@@ -1,0 +1,27 @@
+name: Probe iOS SDK
+on:
+  push:
+    branches: [probe-sdk]
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: macos-26
+    steps:
+      - name: Probe SDK
+        run: |
+          xcode-select -p
+          xcodebuild -version
+          ls -1d /Applications/Xcode*.app || true
+          xcrun --sdk iphoneos --show-sdk-version
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          cat > /tmp/probe.c <<'EOF'
+          #include <mach/mach_types.h>
+          #include <mach/host_info.h>
+          #include <stdio.h>
+          int main(void){ printf("sizeof=%zu ints=%zu\n", sizeof(struct vm_statistics64), sizeof(struct vm_statistics64)/sizeof(int)); return 0; }
+          EOF
+          xcrun --sdk iphoneos clang -target arm64e-apple-ios27.0 -isysroot "$SDK" -fsyntax-only /tmp/probe.c 2>&1 || true
+          xcrun --sdk iphoneos clang -target arm64e-apple-ios27.0 -isysroot "$SDK" -c /tmp/probe.c -o /tmp/probe.o 2>&1 || true
+          xcrun --sdk iphoneos clang -target arm64e-apple-ios27.0 -isysroot "$SDK" /tmp/probe.c -o /tmp/probe 2>&1 || true
+          file /tmp/probe 2>&1 || true
+          echo done
