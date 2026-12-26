@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-unsigned-ipa:
-    runs-on: macos-15-intel
+    runs-on: xcode-27
     timeout-minutes: 45
     steps:
       - name: Checkout source
@@ -43,15 +43,26 @@ jobs:
 
           best_app=""
           best_sdk="0"
+          best_rc="0"
           for app in /Applications/Xcode*.app; do
             [ -d "$app" ] || continue
             dev="$app/Contents/Developer"
             sdk=$(DEVELOPER_DIR="$dev" /usr/bin/xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || echo "0")
             major=${sdk%%.*}
-            echo "$app -> iphoneos SDK ${sdk}"
-            if [ "${major:-0}" -ge 27 ] && [ "${major:-0}" -gt "${best_sdk%%.*}" ]; then
+            is_rc=0
+            case "$app" in *Release_Candidate*) is_rc=1;; esac
+            echo "$app -> iphoneos SDK ${sdk} rc=${is_rc}"
+            [ "${major:-0}" -ge 27 ] || continue
+            better=0
+            if [ "${major:-0}" -gt "${best_sdk%%.*}" ]; then
+              better=1
+            elif [ "${major:-0}" -eq "${best_sdk%%.*}" ] && [ "$is_rc" -lt "$best_rc" ]; then
+              better=1
+            fi
+            if [ "$better" -eq 1 ]; then
               best_app="$app"
               best_sdk="$sdk"
+              best_rc="$is_rc"
             fi
           done
           if [ -n "$best_app" ]; then
@@ -65,6 +76,7 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           {
             echo "macos=$(sw_vers -productVersion) ($(sw_vers -buildVersion))"
+            echo "runner_arch=$(uname -m)"
             echo "xcode_path=$(xcode-select -p)"
             echo "xcode_version=$(xcodebuild -version | tr '\n' ' ')"
             echo "iphoneos_sdk=$(xcrun --sdk iphoneos --show-sdk-version)"

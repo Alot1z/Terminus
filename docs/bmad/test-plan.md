@@ -10,7 +10,7 @@
 | Template SHA-256 | `sha256sum resources/*.hwx` | match `tests/audit_static.py` |
 | Fork static audits after edits | both scripts | PASS |
 
-## CI (GitHub-hosted macOS runner)
+## CI (GitHub-hosted `xcode-27` runner)
 
 1. Record macOS, Xcode, iOS SDK, runner image.
 2. Both upstream static audits.
@@ -25,7 +25,7 @@
      `_CodeSignature`; no `embedded.mobileprovision`.
    - `Info.plist`: bundle id `com.0xjohnny.Terminus`, no `NS*UsageDescription`.
    - 7 template hashes match.
-   - `lipо -info` includes arm64e; `codesign -d` shows no signature.
+   - `lipo -info` includes arm64e; `codesign -d` shows no signature.
    - Diagnostic strings and 8 target pairs present in the binary.
    - List embedded `http(s)://` URL strings.
 8. Upload artifact `Terminus-unsigned-ipa-and-verification`.
