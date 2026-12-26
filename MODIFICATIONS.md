@@ -20,10 +20,13 @@ Dopamine. This fork does not relicense Terminus and keeps `LICENSE.txt`,
   next to the IPA in the Actions artifact.
 - `.github/workflows/build-unsigned-ipa.yml`: new workflow that builds the
   app for device with code signing disabled and uploads an unsigned IPA plus
-  verification report and licence copies as Actions artifacts.
+  verification report and licence copies as Actions artifacts. Actions are
+  pinned to commit SHAs, the token is read-only, `xcode-27` is the default
+  runner with `xcode-27-xlarge` as a manual fallback, and a missing iOS 27
+  SDK is a hard error.
 - `scripts/verify_ipa.py`: new script that audits the IPA structure, hashes,
   Info.plist, signature state and embedded diagnostic markers.
-- `docs/bmad/`: project documents.
+- `docs/bmad/`: project documents, including `security-audit-002.md`.
 
 ## Not changed
 
