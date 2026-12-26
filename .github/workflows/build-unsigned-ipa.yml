@@ -1,0 +1,176 @@
+name: Build unsigned Terminus IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-unsigned-ipa:
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Record source provenance
+        run: |
+          mkdir -p build/artifacts
+          {
+            echo "source_repo=https://github.com/Alot1z/Terminus"
+            echo "upstream_repo=https://github.com/Revealer-team/Terminus"
+            echo "upstream_commit=b5756377e387df3cd8c91cf848fa032ff838de3f"
+            echo "checkout_commit=$(git rev-parse HEAD)"
+            echo "checkout_date=$(git log -1 --format=%cI)"
+            echo "workflow_run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          } | tee build/artifacts/source-provenance.txt
+
+      - name: Inspect and select Xcode toolchain
+        run: |
+          set -euo pipefail
+          sw_vers
+          echo "--- installed Xcode bundles ---"
+          ls -1d /Applications/Xcode*.app 2>/dev/null || true
+          echo "--- default ---"
+          xcode-select -p
+          xcodebuild -version
+          xcodebuild -showsdks || true
+
+          best_app=""
+          best_sdk="0"
+          for app in /Applications/Xcode*.app; do
+            [ -d "$app" ] || continue
+            dev="$app/Contents/Developer"
+            sdk=$(DEVELOPER_DIR="$dev" /usr/bin/xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || echo "0")
+            major=${sdk%%.*}
+            echo "$app -> iphoneos SDK ${sdk}"
+            if [ "${major:-0}" -ge 27 ] && [ "${major:-0}" -gt "${best_sdk%%.*}" ]; then
+              best_app="$app"
+              best_sdk="$sdk"
+            fi
+          done
+          if [ -n "$best_app" ]; then
+            echo "Selecting $best_app (iphoneos SDK $best_sdk)"
+            sudo xcode-select -s "$best_app"
+          else
+            echo "No installed Xcode provides an iOS 27 SDK; continuing with default Xcode and recording the failure if the build cannot target iOS 27.0."
+          fi
+          xcode-select -p
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          {
+            echo "macos=$(sw_vers -productVersion) ($(sw_vers -buildVersion))"
+            echo "xcode_path=$(xcode-select -p)"
+            echo "xcode_version=$(xcodebuild -version | tr '\n' ' ')"
+            echo "iphoneos_sdk=$(xcrun --sdk iphoneos --show-sdk-version)"
+            echo "runner_image=${ImageOS:-unknown}-${ImageVersion:-unknown}"
+            echo "python=$(python3 --version 2>&1)"
+            echo "git=$(git --version)"
+          } | tee build/artifacts/toolchain.txt
+
+      - name: Run upstream static audits and build checks
+        run: |
+          set -euo pipefail
+          python3 tests/audit_static.py | tee build/artifacts/test-audit-static.txt
+          python3 demo/tests/audit_static.py | tee build/artifacts/test-demo-audit-static.txt
+          python3 - <<'PY' | tee build/artifacts/test-profile-table.txt
+          from pathlib import Path
+          import re
+          src = Path("sources/krw/target_profile.m").read_text()
+          machines = re.findall(r'\.machine = "([^"]+)"', src)
+          builds = re.findall(r'\.build = "([^"]+)"', src)
+          pairs = sorted(f"{m}/{b}" for m, b in zip(machines, builds))
+          expected = sorted([
+              "iPad16,1/24B156", "iPhone12,1/24B156", "iPhone12,3/24B156",
+              "iPhone12,8/24B156", "iPhone12,8/24A446", "iPhone19,2/24A446",
+              "iPhone19,4/24A94425", "iPhone19,4/24C65",
+          ])
+          print("profile_pairs=" + ",".join(pairs))
+          print("count=" + str(len(pairs)))
+          print("iphone16,1_present=" + str(any(p.lower().startswith("iphone16,1/") for p in pairs)))
+          assert pairs == expected, (pairs, expected)
+          print("PASS")
+          PY
+          python3 -m py_compile scripts/verify_ipa.py
+          echo "PASS" | tee build/artifacts/test-compile.txt
+
+      - name: Build Terminus for device without code signing
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project Terminus.xcodeproj \
+            -target Terminus \
+            -configuration Release \
+            -sdk iphoneos \
+            ARCHS=arm64e \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            CONFIGURATION_BUILD_DIR="$PWD/build/Products/Release" \
+            OBJROOT="$PWD/build/Intermediates" \
+            SYMROOT="$PWD/build/Products" \
+            build 2>&1 | tee build/artifacts/xcodebuild.log
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="build/Products/Release/Terminus.app"
+          test -d "$APP"
+          rm -rf build/ipa && mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/Terminus.app
+          (cd build/ipa && zip -qry ../artifacts/Terminus-unsigned.ipa Payload)
+          ls -la build/artifacts
+
+      - name: Verify IPA structure, hashes and diagnostics
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_ipa.py \
+            build/artifacts/Terminus-unsigned.ipa \
+            build/artifacts/VERIFICATION.md \
+            build/artifacts/Terminus-unsigned.ipa.sha256 \
+            | tee build/artifacts/verify.log
+          sha256sum build/artifacts/Terminus-unsigned.ipa \
+            | tee -a build/artifacts/Terminus-unsigned.ipa.sha256
+          cp LICENSE.txt build/artifacts/LICENSE.txt
+          cp third_party/libgrabkernel2/LICENSE build/artifacts/LICENSE-libgrabkernel2.txt
+          cp third_party/partial/LICENSE build/artifacts/LICENSE-partial.txt
+          cp MODIFICATIONS.md build/artifacts/MODIFICATIONS.md
+          {
+            echo ""
+            echo "## IPA SHA-256 (from workflow)"
+            echo ""
+            echo '```'
+            cat build/artifacts/Terminus-unsigned.ipa.sha256
+            echo '```'
+          } >> build/artifacts/VERIFICATION.md
+
+      - name: Upload unsigned IPA and verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Terminus-unsigned-ipa-and-verification
+          path: |
+            build/artifacts/Terminus-unsigned.ipa
+            build/artifacts/VERIFICATION.md
+            build/artifacts/Terminus-unsigned.ipa.sha256
+            build/artifacts/LICENSE.txt
+            build/artifacts/LICENSE-libgrabkernel2.txt
+            build/artifacts/LICENSE-partial.txt
+            build/artifacts/MODIFICATIONS.md
+            build/artifacts/verify.log
+            build/artifacts/source-provenance.txt
+            build/artifacts/toolchain.txt
+            build/artifacts/test-*.txt
+            build/artifacts/xcodebuild.log
+          if-no-files-found: error
+          retention-days: 30
