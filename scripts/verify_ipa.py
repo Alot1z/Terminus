@@ -2,6 +2,10 @@
 """Audit an unsigned Terminus IPA and write a verification report.
 
 Usage: verify_ipa.py <ipa> <report.md> <sha256.txt>
+
+All checks read the IPA archive itself. Structure, Info.plist and template
+hashes come from the zip entries. The executable and its markers come from
+the Payload extracted from the IPA, never from the build products directory.
 """
 
 from __future__ import annotations
@@ -34,6 +38,10 @@ EXPECTED_TARGETS = [
     "iPhone19,4/24A94425",
     "iPhone19,4/24C65",
 ]
+FORBIDDEN_TARGET_MACHINE = "iPhone16,1"
+REQUIRED_BUNDLE_ID = "com.0xjohnny.Terminus"
+REQUIRED_MINIMUM_OS = "27.0"
+ALLOWED_RUNNER_LABELS = ("xcode-27", "xcode-27-xlarge")
 
 
 def run(cmd: list[str]) -> tuple[int, str]:
@@ -58,6 +66,19 @@ def find_encodings(blob: bytes, needle: str) -> list[tuple[str, int]]:
     return hits
 
 
+def squash(value: str) -> str:
+    return " ".join(value.replace("/", " ").split())
+
+
+def parse_kv(text: str) -> dict[str, str]:
+    values = {}
+    for line in text.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip()
+    return values
+
+
 def main() -> int:
     ipa = Path(sys.argv[1])
     report_path = Path(sys.argv[2])
@@ -70,6 +91,13 @@ def main() -> int:
 
     data = ipa.read_bytes()
     ipa_sha = sha256_bytes(data)
+    recorded_sha = None
+    if sha_path.is_file() and sha_path.stat().st_size > 0:
+        parts = sha_path.read_text().split()
+        recorded_sha = parts[0] if parts else ""
+        if recorded_sha != ipa_sha:
+            failures.append(
+                f"IPA SHA-256 mismatch: sidecar has {recorded_sha}, actual is {ipa_sha}")
     sha_path.write_text(f"{ipa_sha}  {ipa.name}\n")
 
     add("# Terminus unsigned IPA verification report")
@@ -77,11 +105,16 @@ def main() -> int:
     add(f"- IPA file: `{ipa.name}`")
     add(f"- IPA size: {len(data)} bytes")
     add(f"- IPA SHA-256: `{ipa_sha}`")
+    if recorded_sha is not None:
+        add(f"- IPA SHA-256 sidecar: {'match' if recorded_sha == ipa_sha else 'MISMATCH'}")
+    add("- All checks read this IPA archive. The executable is extracted from "
+        "`Payload/Terminus.app/Terminus` inside the IPA, not from build products.")
     add("")
 
     # Toolchain and source provenance.
     add("## Source and toolchain")
     add("")
+    live: dict[str, str | None] = {}
     for label, cmd in (
         ("Source HEAD (fork)", ["git", "rev-parse", "HEAD"]),
         ("Source describe", ["git", "log", "-1", "--format=%H %cI %s"]),
@@ -92,8 +125,9 @@ def main() -> int:
         ("Python", ["python3", "--version"]),
     ):
         code, out = run(cmd)
-        out = out.replace("\n", " / ")
-        add(f"- {label}: {out if code == 0 else 'unavailable (' + out + ')'}")
+        live[label] = out if code == 0 else None
+        shown = out.replace("\n", " / ")
+        add(f"- {label}: {shown if code == 0 else 'unavailable (' + shown + ')'}")
     for env_name in ("ImageOS", "ImageVersion", "RUNNER_OS", "RUNNER_ARCH",
                      "GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID",
                      "GITHUB_RUN_ATTEMPT", "GITHUB_SHA"):
@@ -105,6 +139,62 @@ def main() -> int:
         add(f"- Workflow run: {run_url}")
     add("")
 
+    # Provenance record files written by the workflow next to the IPA.
+    add("## Provenance record")
+    add("")
+    provenance_path = ipa.parent / "source-provenance.txt"
+    toolchain_path = ipa.parent / "toolchain.txt"
+    provenance = (parse_kv(provenance_path.read_text())
+                  if provenance_path.is_file() else None)
+    toolchain = (parse_kv(toolchain_path.read_text())
+                 if toolchain_path.is_file() else None)
+    if provenance is None:
+        failures.append("missing provenance record: source-provenance.txt")
+        add("- `source-provenance.txt`: MISSING")
+    else:
+        commit = provenance.get("checkout_commit", "")
+        add(f"- checkout_commit: `{commit}`")
+        add(f"- upstream_commit: `{provenance.get('upstream_commit', '')}`")
+        add(f"- workflow_run: `{provenance.get('workflow_run', '')}`")
+        if not re.fullmatch(r"[0-9a-f]{40}", commit):
+            failures.append(f"invalid checkout_commit in provenance record: {commit!r}")
+        live_head = live.get("Source HEAD (fork)")
+        if live_head and commit != live_head:
+            failures.append(
+                f"provenance checkout_commit {commit} does not match source HEAD {live_head}")
+        env_sha = os.environ.get("GITHUB_SHA")
+        if env_sha and commit != env_sha:
+            failures.append(
+                f"provenance checkout_commit {commit} does not match GITHUB_SHA {env_sha}")
+        for key in ("source_repo", "upstream_repo", "upstream_commit", "workflow_run"):
+            if not provenance.get(key):
+                failures.append(f"provenance record is missing {key}")
+    if toolchain is None:
+        failures.append("missing toolchain record: toolchain.txt")
+        add("- `toolchain.txt`: MISSING")
+    else:
+        runner_label = toolchain.get("runner_label", "")
+        xcode_value = toolchain.get("xcode_version", "")
+        sdk_value = toolchain.get("iphoneos_sdk", "")
+        add(f"- runner_label: `{runner_label}`")
+        add(f"- xcode_version: `{xcode_value}`")
+        add(f"- iphoneos_sdk: `{sdk_value}`")
+        if runner_label not in ALLOWED_RUNNER_LABELS:
+            failures.append(f"unexpected runner_label in provenance record: {runner_label!r}")
+        if not xcode_value.startswith("Xcode 27."):
+            failures.append(f"unexpected Xcode version in provenance record: {xcode_value!r}")
+        live_xcode = live.get("Xcode")
+        if live_xcode and squash(xcode_value) != squash(live_xcode):
+            failures.append(
+                f"provenance Xcode {xcode_value!r} does not match live {live_xcode!r}")
+        if not sdk_value.startswith("27."):
+            failures.append(f"unexpected iOS SDK in provenance record: {sdk_value!r}")
+        live_sdk = live.get("iOS SDK")
+        if live_sdk and sdk_value != live_sdk:
+            failures.append(
+                f"provenance iOS SDK {sdk_value!r} does not match live {live_sdk!r}")
+    add("")
+
     with zipfile.ZipFile(ipa) as zf:
         names = zf.namelist()
         add("## IPA structure")
@@ -112,6 +202,13 @@ def main() -> int:
         bad = [n for n in names if not n.startswith("Payload/") and n != "Payload/"]
         if bad:
             failures.append(f"entries outside Payload/: {bad[:5]}")
+        app_bundles = sorted({
+            n.split("/")[1] for n in names
+            if n.startswith("Payload/") and len(n.split("/")) >= 3
+        })
+        add(f"- App bundles under Payload/: `{app_bundles}`")
+        if app_bundles != ["Terminus.app"]:
+            failures.append(f"expected only Payload/Terminus.app, found: {app_bundles}")
         for name in sorted(names):
             if "/" in name and not name.endswith("/"):
                 info = zf.getinfo(name)
@@ -152,8 +249,14 @@ def main() -> int:
         add(f"- LSSupportsOpeningDocumentsInPlace: `{plist.get('LSSupportsOpeningDocumentsInPlace')}`")
         if permission_keys:
             failures.append(f"unexpected permission usage strings: {permission_keys}")
-        if plist.get("CFBundleIdentifier") != "com.0xjohnny.Terminus":
-            failures.append("unexpected CFBundleIdentifier")
+        if plist.get("CFBundleIdentifier") != REQUIRED_BUNDLE_ID:
+            failures.append(f"unexpected CFBundleIdentifier: {plist.get('CFBundleIdentifier')!r}")
+        if plist.get("MinimumOSVersion") != REQUIRED_MINIMUM_OS:
+            failures.append(
+                f"unexpected MinimumOSVersion: {plist.get('MinimumOSVersion')!r} "
+                f"(expected {REQUIRED_MINIMUM_OS})")
+        if not str(plist.get("DTSDKName", "")).startswith("iphoneos27."):
+            failures.append(f"unexpected DTSDKName: {plist.get('DTSDKName')!r}")
         add("")
 
         # Resource template hashes.
@@ -168,7 +271,7 @@ def main() -> int:
                 failures.append(f"template hash mismatch: {name}")
         add("")
 
-        # Binary inspection needs extraction.
+        # Binary inspection needs extraction from the IPA.
         extract_dir = ipa.parent / "_verify_extract"
         zf.extractall(extract_dir)
     binary = extract_dir / app_prefix / "Terminus"
@@ -177,7 +280,7 @@ def main() -> int:
     add("")
     code, out = run(["lipo", "-info", str(binary)])
     add(f"- lipo -info: `{out}`")
-    if "arm64e" not in out:
+    if code != 0 or "arm64e" not in out:
         failures.append(f"binary arch does not include arm64e: {out}")
     code, out = run(["otool", "-L", str(binary)])
     add("- Linked libraries:")
@@ -189,6 +292,8 @@ def main() -> int:
         failures.append("binary appears to carry a code signature")
     code, out = run(["otool", "-hv", str(binary)])
     add(f"- Mach-O header: `{out.replace(chr(10), ' | ')}`")
+    if code != 0 or "ARM64" not in out:
+        failures.append(f"Mach-O header is not an ARM64 executable: {out}")
     add("")
 
     blob = binary.read_bytes()
@@ -235,6 +340,92 @@ def main() -> int:
         f"{'yes' if all(find_encodings(blob, p) for p in EXPECTED_TARGETS) else 'no'}")
     add("")
 
+    add("## Unsupported target path markers")
+    add("")
+    for marker in ("unsupported exact target", "is NOT in the exact target table"):
+        found = find_encodings(blob, marker)
+        if found:
+            where = ", ".join(f"{enc} at byte {off}" for enc, off in found)
+            add(f"- `{marker}`: present in `{binary_name}` ({where})")
+        else:
+            add(f"- `{marker}`: MISSING from `{binary_name}`")
+            failures.append(
+                f"unsupported-target marker missing from {binary_name}: {marker}")
+    add("")
+
+    add(f"## Target profile table and {FORBIDDEN_TARGET_MACHINE} guard")
+    add("")
+    if any(p.lower().startswith(FORBIDDEN_TARGET_MACHINE.lower() + "/")
+           for p in EXPECTED_TARGETS):
+        failures.append(
+            f"{FORBIDDEN_TARGET_MACHINE} is present in the expected pair list")
+    repo_root = Path(__file__).resolve().parents[1]
+    profile_src = repo_root / "sources" / "krw" / "target_profile.m"
+    app_src = repo_root / "src" / "main.m"
+    forbidden = FORBIDDEN_TARGET_MACHINE.lower()
+    for label, path in (("target_profile.m", profile_src), ("main.m", app_src)):
+        if not path.is_file():
+            failures.append(f"missing source file for guard: {label}")
+            add(f"- `{label}`: MISSING")
+            continue
+        source_text = path.read_text()
+        if forbidden in source_text.lower():
+            failures.append(f"{FORBIDDEN_TARGET_MACHINE} appears in source file {label}")
+            add(f"- `{label}` contains `{FORBIDDEN_TARGET_MACHINE}`: FAIL")
+        else:
+            add(f"- `{label}` has no `{FORBIDDEN_TARGET_MACHINE}`: pass")
+    if profile_src.is_file():
+        source_text = profile_src.read_text()
+        machines = re.findall(r'\.machine = "([^"]+)"', source_text)
+        builds = re.findall(r'\.build = "([^"]+)"', source_text)
+        pairs = [f"{machine}/{build}" for machine, build in zip(machines, builds)]
+        add(f"- Source profile pairs ({len(pairs)}): "
+            + ", ".join(f"`{pair}`" for pair in pairs))
+        if len(machines) != len(builds) or len(pairs) != 8:
+            failures.append(
+                f"source profile table must have exactly 8 machine/build pairs: "
+                f"{len(machines)} machines, {len(builds)} builds")
+        if sorted(pairs) != sorted(EXPECTED_TARGETS):
+            failures.append(
+                f"source profile table differs from expected 8 pairs: {pairs}")
+        bad_pairs = [pair for pair in pairs
+                     if pair.lower().startswith(forbidden + "/")]
+        if bad_pairs:
+            failures.append(
+                f"{FORBIDDEN_TARGET_MACHINE} appears in supported pairs: {bad_pairs}")
+    if app_src.is_file():
+        app_text = app_src.read_text()
+        block = app_text.split("static NSString *const kSupportedTargets[] = {", 1)
+        if len(block) != 2:
+            failures.append("display target table kSupportedTargets was not found in main.m")
+        else:
+            body = block[1].split("};", 1)[0]
+            app_pairs = re.findall(r'@"([^"]+)"', body)
+            add(f"- Display target pairs ({len(app_pairs)}): "
+                + ", ".join(f"`{pair}`" for pair in app_pairs))
+            if sorted(app_pairs) != sorted(EXPECTED_TARGETS) or len(app_pairs) != 8:
+                failures.append(
+                    f"display target table must match the 8 expected pairs: {app_pairs}")
+            bad_display = [pair for pair in app_pairs
+                           if pair.lower().startswith(forbidden + "/")]
+            if bad_display:
+                failures.append(
+                    f"{FORBIDDEN_TARGET_MACHINE} appears in display pairs: {bad_display}")
+    guard_hits = []
+    for label, encoding in (("UTF-8", "utf-8"), ("UTF-16LE", "utf-16-le")):
+        offset = blob.lower().find(forbidden.encode(encoding))
+        if offset >= 0:
+            guard_hits.append(f"{label} at byte {offset}")
+    if guard_hits:
+        failures.append(
+            f"{FORBIDDEN_TARGET_MACHINE} appears in executable: {', '.join(guard_hits)}")
+        add(f"- `{binary_name}` contains `{FORBIDDEN_TARGET_MACHINE}`: "
+            f"FAIL ({', '.join(guard_hits)})")
+    else:
+        add(f"- `{binary_name}` does not contain `{FORBIDDEN_TARGET_MACHINE}` "
+            "in UTF-8 or UTF-16LE: pass")
+    add("")
+
     add("## Notes")
     add("")
     for note in notes:
@@ -251,7 +442,8 @@ def main() -> int:
         for failure in failures:
             add(f"- {failure}")
     else:
-        add("PASS — structure, hashes, diagnostics markers and signature checks passed.")
+        add("PASS — structure, hashes, diagnostics markers, provenance and "
+            "signature checks passed.")
     add("")
     report_path.write_text("\n".join(lines))
     print("\n".join(lines[-25:]))
