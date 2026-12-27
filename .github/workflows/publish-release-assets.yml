@@ -49,6 +49,7 @@ jobs:
           gh release upload "$TAG" \
             dist/artifact/Terminus-unsigned.ipa \
             dist/artifact/VERIFICATION.md \
+            -R "$GITHUB_REPOSITORY" \
             --clobber
-          gh release view "$TAG" --json assets \
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets \
             --jq '.assets[] | "\(.name) \(.size) bytes \(.digest // "")"'
