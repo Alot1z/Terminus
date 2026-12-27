@@ -93,12 +93,14 @@ def main() -> int:
     ipa_sha = sha256_bytes(data)
     recorded_sha = None
     if sha_path.is_file() and sha_path.stat().st_size > 0:
-        parts = sha_path.read_text().split()
-        recorded_sha = parts[0] if parts else ""
-        if recorded_sha != ipa_sha:
+        hashes = [line.split()[0] for line in sha_path.read_text().splitlines()
+                  if line.split()]
+        recorded_sha = hashes[0] if hashes else ""
+        if not hashes or any(value != ipa_sha for value in hashes):
             failures.append(
                 f"IPA SHA-256 mismatch: sidecar has {recorded_sha}, actual is {ipa_sha}")
-    sha_path.write_text(f"{ipa_sha}  {ipa.name}\n")
+    else:
+        sha_path.write_text(f"{ipa_sha}  {ipa.name}\n")
 
     add("# Terminus unsigned IPA verification report")
     add("")
@@ -148,24 +150,51 @@ def main() -> int:
                   if provenance_path.is_file() else None)
     toolchain = (parse_kv(toolchain_path.read_text())
                  if toolchain_path.is_file() else None)
+    repository = ""
+    source_commit = ""
+    workflow_run_id = ""
+    runner_image = ""
+    runner_label = ""
+    xcode_value = ""
+    sdk_value = ""
     if provenance is None:
         failures.append("missing provenance record: source-provenance.txt")
         add("- `source-provenance.txt`: MISSING")
     else:
         commit = provenance.get("checkout_commit", "")
+        source_commit = commit
         add(f"- checkout_commit: `{commit}`")
         add(f"- upstream_commit: `{provenance.get('upstream_commit', '')}`")
         add(f"- workflow_run: `{provenance.get('workflow_run', '')}`")
+        source_repo = provenance.get("source_repo", "")
+        repo_from_url = re.sub(r"^https?://github\.com/", "", source_repo).strip("/")
+        repository = os.environ.get("GITHUB_REPOSITORY") or repo_from_url
+        if repository and repo_from_url and repository != repo_from_url:
+            failures.append(
+                f"repository {repository!r} does not match provenance source_repo {repo_from_url!r}")
+        run_match = re.search(r"/actions/runs/(\d+)", provenance.get("workflow_run", ""))
+        workflow_run_id = run_match.group(1) if run_match else ""
+        if not workflow_run_id:
+            failures.append("provenance workflow_run has no run id")
         if not re.fullmatch(r"[0-9a-f]{40}", commit):
             failures.append(f"invalid checkout_commit in provenance record: {commit!r}")
+        expected_source = os.environ.get("VERIFY_SOURCE_COMMIT")
+        if expected_source and commit != expected_source:
+            failures.append(
+                f"provenance checkout_commit {commit} does not match VERIFY_SOURCE_COMMIT {expected_source}")
         live_head = live.get("Source HEAD (fork)")
         if live_head and commit != live_head:
             failures.append(
                 f"provenance checkout_commit {commit} does not match source HEAD {live_head}")
         env_sha = os.environ.get("GITHUB_SHA")
-        if env_sha and commit != env_sha:
+        if not expected_source and env_sha and commit != env_sha:
             failures.append(
                 f"provenance checkout_commit {commit} does not match GITHUB_SHA {env_sha}")
+        expected_run = (os.environ.get("VERIFY_WORKFLOW_RUN_ID") or
+                        os.environ.get("GITHUB_RUN_ID"))
+        if workflow_run_id and expected_run and workflow_run_id != expected_run:
+            failures.append(
+                f"provenance workflow_run_id {workflow_run_id} does not match {expected_run}")
         for key in ("source_repo", "upstream_repo", "upstream_commit", "workflow_run"):
             if not provenance.get(key):
                 failures.append(f"provenance record is missing {key}")
@@ -173,12 +202,16 @@ def main() -> int:
         failures.append("missing toolchain record: toolchain.txt")
         add("- `toolchain.txt`: MISSING")
     else:
+        runner_image = toolchain.get("runner_image", "")
         runner_label = toolchain.get("runner_label", "")
         xcode_value = toolchain.get("xcode_version", "")
         sdk_value = toolchain.get("iphoneos_sdk", "")
+        add(f"- runner_image: `{runner_image}`")
         add(f"- runner_label: `{runner_label}`")
         add(f"- xcode_version: `{xcode_value}`")
         add(f"- iphoneos_sdk: `{sdk_value}`")
+        if not runner_image:
+            failures.append("provenance record is missing runner_image")
         if runner_label not in ALLOWED_RUNNER_LABELS:
             failures.append(f"unexpected runner_label in provenance record: {runner_label!r}")
         if not xcode_value.startswith("Xcode 27."):
@@ -193,6 +226,32 @@ def main() -> int:
         if live_sdk and sdk_value != live_sdk:
             failures.append(
                 f"provenance iOS SDK {sdk_value!r} does not match live {live_sdk!r}")
+    add("")
+
+    provenance_tuple = {
+        "repository": repository,
+        "source_commit": source_commit,
+        "workflow_run_id": workflow_run_id,
+        "runner_image": runner_image,
+        "runner_label": runner_label,
+        "xcode_version": xcode_value,
+        "iphoneos_sdk": sdk_value,
+        "ipa_sha256": ipa_sha,
+    }
+    for key, value in provenance_tuple.items():
+        if not value:
+            failures.append(f"provenance tuple is missing {key}")
+    add("## Provenance tuple")
+    add("")
+    add("```text")
+    for key in ("repository", "source_commit", "workflow_run_id", "runner_image",
+                "runner_label", "xcode_version", "iphoneos_sdk", "ipa_sha256"):
+        add(f"{key}={provenance_tuple[key]}")
+    add("```")
+    if os.environ.get("VERIFY_SOURCE_COMMIT"):
+        add("")
+        add("- Archived artifact re-verification: checks ran on the IPA from the "
+            "recorded run; no rebuild was performed.")
     add("")
 
     with zipfile.ZipFile(ipa) as zf:
