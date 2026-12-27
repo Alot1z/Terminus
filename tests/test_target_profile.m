@@ -1,17 +1,21 @@
-// Host-side negative test for the real target-profile lookup.
+// Host-side negative test for the real target-profile lookup and guard order.
 //
 // Compile on macOS:
 //   clang -fobjc-arc -framework Foundation -I sources/krw \
 //     tests/test_target_profile.m -o build/test-target-profile
 //
-// This test runs KRWTargetProfileFind, the lookup the app calls in
-// sources/krw/krw.m. It checks that all 8 supported pairs resolve, that
-// iPhone16,1 never appears in the table, and that unknown pairs return the
-// documented unsupported result: a NULL profile and the name "unsupported".
-// It does not prove runtime behaviour on a device.
+// Run from the repository root. This test runs KRWTargetProfileFind, the
+// lookup the app calls in sources/krw/krw.m. It checks that all 8 supported
+// pairs resolve, that iPhone16,1 never appears, that unknown or malformed
+// identifiers return the documented unsupported result (NULL profile and
+// name "unsupported"), and that the source guard returns before template
+// loading and transport start. It does not prove runtime behaviour on a
+// device.
 
 #import <Foundation/Foundation.h>
+#import <stdio.h>
 #import <string.h>
+#import <strings.h>
 
 #include "../sources/krw/target_profile.m"
 
@@ -22,6 +26,64 @@ static void check(BOOL condition, NSString *message) {
         fprintf(stderr, "FAIL: %s\n", message.UTF8String);
         gFailures += 1;
     }
+}
+
+static NSUInteger FindAfter(NSString *text, NSString *needle, NSUInteger from) {
+    if (from == NSNotFound || from >= text.length) return NSNotFound;
+    NSRange range = [text rangeOfString:needle options:0
+                                  range:NSMakeRange(from, text.length - from)];
+    return range.location;
+}
+
+static BOOL GuardOrderOK(void) {
+    NSError *error = nil;
+    NSString *krw = [NSString stringWithContentsOfFile:@"sources/krw/krw.m"
+                                              encoding:NSUTF8StringEncoding
+                                                 error:&error];
+    NSString *api = [NSString stringWithContentsOfFile:@"sources/krw/krw_api.m"
+                                              encoding:NSUTF8StringEncoding
+                                                 error:&error];
+    if (!krw || !api) {
+        check(NO, @"cannot read sources/krw/krw.m or krw_api.m for guard order");
+        return NO;
+    }
+    NSUInteger init = FindAfter(krw, @"- (BOOL)initializeWithError:", 0);
+    NSUInteger machine = FindAfter(krw, @"SysctlString(\"hw.machine\")", init);
+    NSUInteger build = FindAfter(krw, @"SysctlString(\"kern.osversion\")", machine);
+    NSUInteger lookup = FindAfter(krw, @"_profile = KRWTargetProfileFind(machine, build);", build);
+    NSUInteger unsupported = FindAfter(krw, @"unsupported exact target", lookup);
+    NSUInteger templates = FindAfter(krw, @"[self loadTemplates:error]", unsupported);
+    NSUInteger transport = FindAfter(krw, @"[_transport startWithError:&transportError]", templates);
+    NSUInteger apiInit = FindAfter(api, @"[gContext initializeWithError:&error]", 0);
+    NSUInteger socketCarrier = FindAfter(api, @"openStableSocketCarrierWithError", apiInit);
+    BOOL ordered = init != NSNotFound && machine != NSNotFound &&
+        build != NSNotFound && lookup != NSNotFound &&
+        unsupported != NSNotFound && templates != NSNotFound &&
+        transport != NSNotFound && apiInit != NSNotFound &&
+        socketCarrier != NSNotFound &&
+        init < machine && machine < build && build < lookup &&
+        lookup < unsupported && unsupported < templates &&
+        templates < transport && apiInit < socketCarrier;
+    check(ordered, @"guard order is not lookup -> fail -> templates -> transport");
+    printf("GUARD_ORDER lookup_before_unsupported=%d unsupported_before_loadTemplates=%d "
+           "loadTemplates_before_transport_start=%d initialize_before_socket_carrier=%d\n",
+           lookup < unsupported, unsupported < templates,
+           templates < transport, apiInit < socketCarrier);
+    return ordered;
+}
+
+static void ExpectUnsupported(NSString *machine, NSString *build,
+                              NSString *category, NSString *label,
+                              BOOL guardOrder) {
+    const KRWTargetProfile *profile = KRWTargetProfileFind(machine, build);
+    NSString *name = KRWTargetProfileName(profile);
+    BOOL ok = profile == NULL && [name isEqualToString:@"unsupported"];
+    check(ok, [NSString stringWithFormat:@"%@ %@ did not return unsupported",
+                                         category, label]);
+    printf("FAILURE_CASE %s %s -> profile=%s name=%s kernel_access=%s\n",
+           category.UTF8String, label.UTF8String,
+           profile ? "NONNULL" : "NULL", name.UTF8String,
+           (ok && guardOrder) ? "blocked_before_transport_start" : "ORDER_CHECK_FAILED");
 }
 
 int main(void) {
@@ -64,6 +126,8 @@ int main(void) {
             }
         }
 
+        BOOL guardOrder = GuardOrderOK();
+
         // Unknown pairs, including iPhone16,1 with any build number.
         NSArray<NSArray<NSString *> *> *unknown = @[
             @[@"iPhone16,1", @"24A446"],
@@ -101,6 +165,46 @@ int main(void) {
             check([KRWTargetProfileName(profile) isEqualToString:@"unsupported"],
                   [NSString stringWithFormat:@"iPhone16,1/%@ is not unsupported", build]);
         }
+
+        // Required failure-case groups.
+        ExpectUnsupported(@"iPhone99,1", @"24B156",
+                          @"unknown_device_identifier", @"iPhone99,1/24B156", guardOrder);
+        ExpectUnsupported(@"Pixel9", @"24A446",
+                          @"unknown_device_identifier", @"Pixel9/24A446", guardOrder);
+        ExpectUnsupported(@"iPhone19,4", @"99Z999",
+                          @"known_device_unknown_build", @"iPhone19,4/99Z999", guardOrder);
+        ExpectUnsupported(@"iPhone12,8", @"24A999",
+                          @"known_device_unknown_build", @"iPhone12,8/24A999", guardOrder);
+        ExpectUnsupported(@"iPhone19,2", @"24C65",
+                          @"known_device_unknown_build", @"iPhone19,2/24C65", guardOrder);
+        ExpectUnsupported(@"", @"",
+                          @"empty_identification", @"<empty>/<empty>", guardOrder);
+        ExpectUnsupported(@"iPhone19,4", @"",
+                          @"empty_identification", @"iPhone19,4/<empty>", guardOrder);
+        ExpectUnsupported(@"", @"24A94425",
+                          @"empty_identification", @"<empty>/24A94425", guardOrder);
+        ExpectUnsupported(nil, @"24A94425",
+                          @"failed_identification", @"nil/24A94425", guardOrder);
+        ExpectUnsupported(@"iPhone19,4", nil,
+                          @"failed_identification", @"iPhone19,4/nil", guardOrder);
+        ExpectUnsupported(nil, nil,
+                          @"failed_identification", @"nil/nil", guardOrder);
+        ExpectUnsupported(@" iPhone19,4", @"24A94425",
+                          @"malformed_target_information", @"space_prefix", guardOrder);
+        ExpectUnsupported(@"iPhone19,4 ", @"24A94425",
+                          @"malformed_target_information", @"space_suffix", guardOrder);
+        ExpectUnsupported(@"iPhone19,4\n", @"24A94425",
+                          @"malformed_target_information", @"newline", guardOrder);
+        ExpectUnsupported(@"iphone19,4", @"24A94425",
+                          @"malformed_target_information", @"lowercase_machine", guardOrder);
+        ExpectUnsupported(@"iPhone19,4", @"24a94425",
+                          @"malformed_target_information", @"lowercase_build", guardOrder);
+        ExpectUnsupported(@"unavailable", @"unavailable",
+                          @"unavailable_target_information", @"unavailable/unavailable", guardOrder);
+        ExpectUnsupported(@"iPhone19,4", @"unavailable",
+                          @"unavailable_target_information", @"iPhone19,4/unavailable", guardOrder);
+        ExpectUnsupported(@"iPhone19,4", @"24A94425;drop",
+                          @"malformed_target_information", @"suffix_injection", guardOrder);
 
         if (gFailures == 0) {
             printf("PASS: 8 supported pairs resolve, iPhone16,1 is absent, "
