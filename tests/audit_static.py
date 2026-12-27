@@ -77,6 +77,20 @@ def main() -> None:
     assert "grabkernel.m in Sources" in project
 
     engine = read(KRW / "krw.m")
+    init_impl = engine[engine.index("- (BOOL)initializeWithError:"):]
+    order = [
+        init_impl.index('SysctlString("hw.machine")'),
+        init_impl.index('SysctlString("kern.osversion")'),
+        init_impl.index("_profile = KRWTargetProfileFind(machine, build);"),
+        init_impl.index("unsupported exact target"),
+        init_impl.index("[self loadTemplates:error]"),
+        init_impl.index("[_transport startWithError:&transportError]"),
+    ]
+    assert order == sorted(order), order
+    assert "if (!_profile) {\n        return [self fail:" in init_impl
+    assert api.index("[gContext initializeWithError:&error]") < api.index(
+        "openStableSocketCarrierWithError")
+    assert "KRWTargetProfileFind(machine, build)" in engine
     readme = read(ROOT / "readme.md")
     assert "- (BOOL)prefersBulkProof" in engine
     assert "return UsesH12NativeReadCarrier(_profile);" in engine
