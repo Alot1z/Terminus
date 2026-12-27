@@ -41,12 +41,19 @@ def main() -> None:
         assert f'"{machine}"' in profiles
         assert f'"{build}"' in profiles
 
+    assert "iPhone16,1" not in profiles.lower()
+    assert profiles.count(".machine = ") == 8
+    assert profiles.count(".build = ") == 8
+
     public = read(KRW / "krw.h")
     private = read(KRW / "krw_internal.h")
     app = read(SRC / "main.m")
     api = read(KRW / "krw_api.m")
     assert "@interface KRWContext" not in public
     assert "@interface KRWContext" in private
+    assert "iPhone16,1" not in app.lower()
+    assert app.count('@"iPad16,1/24B156"') == 1
+    assert app.count('@"iPhone19,4/24C65"') == 1
     assert 'setTitle:@"RUN TESTS"' in app
     assert "status = krw_run_probe();" in app
     assert "static int RunProofLocked(void)" in api
