@@ -14,6 +14,8 @@ import hashlib
 import os
 import plistlib
 import re
+import shutil
+import struct
 import subprocess
 import sys
 import zipfile
@@ -42,6 +44,70 @@ FORBIDDEN_TARGET_MACHINE = "iPhone16,1"
 REQUIRED_BUNDLE_ID = "com.0xjohnny.Terminus"
 REQUIRED_MINIMUM_OS = "27.0"
 ALLOWED_RUNNER_LABELS = ("xcode-27", "xcode-27-xlarge")
+MACHO_MAGIC_64_LE = b"\xcf\xfa\xed\xfe"
+MACHO_CPU_TYPE_ARM64 = 0x0100000C
+MACHO_FILE_TYPE_EXECUTE = 2
+MACHO_ARM64E_SUBTYPE = 2
+LC_CODE_SIGNATURE = 0x1D
+LC_LOAD_DYLIB_COMMANDS = {
+    0x0C: "LC_LOAD_DYLIB",
+    0x20: "LC_LAZY_LOAD_DYLIB",
+    0x8000001F: "LC_REEXPORT_DYLIB",
+    0x80000018: "LC_LOAD_WEAK_DYLIB",
+    0x80000023: "LC_LOAD_UPWARD_DYLIB",
+}
+
+
+def parse_macho(blob: bytes) -> dict[str, object]:
+    """Parse a thin 64-bit little-endian Mach-O executable without Apple tools."""
+    if len(blob) < 32 or blob[:4] != MACHO_MAGIC_64_LE:
+        raise ValueError("not a 64-bit little-endian Mach-O file")
+    (magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds,
+     flags, reserved) = struct.unpack_from("<IIIIIIII", blob, 0)
+    offset = 32
+    libraries: list[str] = []
+    has_code_signature = False
+    for _ in range(ncmds):
+        if offset + 8 > len(blob):
+            raise ValueError("truncated Mach-O load command header")
+        cmd, cmdsize = struct.unpack_from("<II", blob, offset)
+        if cmdsize < 8 or offset + cmdsize > len(blob):
+            raise ValueError(f"invalid Mach-O load command size {cmdsize}")
+        if cmd in LC_LOAD_DYLIB_COMMANDS:
+            if cmdsize < 24:
+                raise ValueError("truncated Mach-O dylib load command")
+            name_offset = struct.unpack_from("<I", blob, offset + 8)[0]
+            if name_offset < 24 or name_offset >= cmdsize:
+                raise ValueError("invalid Mach-O dylib name offset")
+            end = blob.find(b"\x00", offset + name_offset, offset + cmdsize)
+            if end < 0:
+                raise ValueError("unterminated Mach-O dylib name")
+            libraries.append(
+                blob[offset + name_offset:end].decode("utf-8", errors="replace"))
+        if cmd == LC_CODE_SIGNATURE:
+            has_code_signature = True
+        offset += cmdsize
+    if offset != 32 + sizeofcmds:
+        raise ValueError(
+            f"Mach-O load command region mismatch: {offset} != {32 + sizeofcmds}")
+    subtype = cpusubtype & 0x00FFFFFF
+    if cputype == MACHO_CPU_TYPE_ARM64 and subtype == MACHO_ARM64E_SUBTYPE:
+        arch = "arm64e"
+    elif cputype == MACHO_CPU_TYPE_ARM64 and subtype == 0:
+        arch = "arm64"
+    else:
+        arch = f"cputype-{cputype}-subtype-{subtype}"
+    return {
+        "magic": magic,
+        "cputype": cputype,
+        "cpusubtype": cpusubtype,
+        "subtype": subtype,
+        "filetype": filetype,
+        "flags": flags,
+        "arch": arch,
+        "libraries": libraries,
+        "has_code_signature": has_code_signature,
+    }
 
 
 def run(cmd: list[str]) -> tuple[int, str]:
@@ -334,28 +400,71 @@ def main() -> int:
         extract_dir = ipa.parent / "_verify_extract"
         zf.extractall(extract_dir)
     binary = extract_dir / app_prefix / "Terminus"
+    blob = binary.read_bytes()
+    macho = None
+    macho_error = None
+    try:
+        macho = parse_macho(blob)
+    except ValueError as exc:
+        macho_error = str(exc)
 
     add("## Binary and signature")
     add("")
-    code, out = run(["lipo", "-info", str(binary)])
-    add(f"- lipo -info: `{out}`")
-    if code != 0 or "arm64e" not in out:
-        failures.append(f"binary arch does not include arm64e: {out}")
-    code, out = run(["otool", "-L", str(binary)])
-    add("- Linked libraries:")
-    for lib in out.splitlines()[1:]:
-        add(f"  - `{lib.strip()}`")
-    code, out = run(["codesign", "-d", "--entitlements", ":-", str(binary)])
-    add(f"- codesign -d result (exit {code}): `{out.replace(chr(10), ' | ')}`")
-    if code == 0 and out.strip():
-        failures.append("binary appears to carry a code signature")
-    code, out = run(["otool", "-hv", str(binary)])
-    add(f"- Mach-O header: `{out.replace(chr(10), ' | ')}`")
-    if code != 0 or "ARM64" not in out:
-        failures.append(f"Mach-O header is not an ARM64 executable: {out}")
-    add("")
+    if shutil.which("lipo"):
+        code, out = run(["lipo", "-info", str(binary)])
+        add(f"- lipo -info: `{out}`")
+        if code != 0 or "arm64e" not in out:
+            failures.append(f"binary arch does not include arm64e: {out}")
+    elif macho is not None:
+        add(f"- Mach-O architecture (pure Python): `{macho['arch']}` "
+            f"(cputype={macho['cputype']}, cpusubtype={macho['cpusubtype']})")
+        if (macho["arch"] != "arm64e" or
+                macho["filetype"] != MACHO_FILE_TYPE_EXECUTE):
+            failures.append(
+                f"binary is not an arm64e executable Mach-O: {macho}")
+    else:
+        add(f"- Mach-O architecture (pure Python): FAIL `{macho_error}`")
+        failures.append(f"cannot parse Mach-O: {macho_error}")
 
-    blob = binary.read_bytes()
+    if shutil.which("otool"):
+        code, out = run(["otool", "-L", str(binary)])
+        add("- Linked libraries:")
+        for lib in out.splitlines()[1:]:
+            add(f"  - `{lib.strip()}`")
+    elif macho is not None:
+        add("- Linked libraries (pure Python):")
+        for lib in macho["libraries"]:
+            add(f"  - `{lib}`")
+    else:
+        add("- Linked libraries (pure Python): unavailable (Mach-O parse failed)")
+
+    if shutil.which("codesign"):
+        code, out = run(["codesign", "-d", "--entitlements", ":-", str(binary)])
+        add(f"- codesign -d result (exit {code}): `{out.replace(chr(10), ' | ')}`")
+        if code == 0 and out.strip():
+            failures.append("binary appears to carry a code signature")
+    elif macho is not None:
+        signed = bool(macho["has_code_signature"])
+        add(f"- Code signature (pure Python): `LC_CODE_SIGNATURE {'present' if signed else 'absent'}`")
+        if signed:
+            failures.append("binary has an LC_CODE_SIGNATURE load command")
+    else:
+        add("- Code signature (pure Python): unavailable (Mach-O parse failed)")
+
+    if shutil.which("otool"):
+        code, out = run(["otool", "-hv", str(binary)])
+        add(f"- Mach-O header: `{out.replace(chr(10), ' | ')}`")
+        if code != 0 or "ARM64" not in out:
+            failures.append(f"Mach-O header is not an ARM64 executable: {out}")
+    elif macho is not None:
+        header = (f"MH_MAGIC_64 ARM64 {macho['arch']} filetype={macho['filetype']} "
+                  f"ncmds_ok=1 flags=0x{macho['flags']:x}")
+        add(f"- Mach-O header (pure Python): `{header}`")
+        if macho["arch"] != "arm64e":
+            failures.append(f"Mach-O header is not an ARM64 arm64e executable: {header}")
+    else:
+        add("- Mach-O header (pure Python): unavailable (Mach-O parse failed)")
+    add("")
     binary_name = app_prefix + "Terminus"
     text = blob.decode("latin-1")
     urls = sorted(set(re.findall(r"https?://[A-Za-z0-9./_%:;@?&=+~-]+", text)))
