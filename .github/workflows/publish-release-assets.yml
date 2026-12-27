@@ -1,0 +1,54 @@
+name: Publish verified IPA to release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag"
+        required: true
+        default: "v0.1.0-terminus"
+      run_id:
+        description: "Workflow run that uploaded the verified artifact"
+        required: true
+        default: "52075312846"
+      expected_sha256:
+        description: "Expected SHA-256 of Terminus-unsigned.ipa"
+        required: true
+        default: "f7e2298984f7c6df1d50bfee9350bc884705ff51f029bca7a1da8453b7f2e07e"
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download verified artifact and attach IPA and report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          RUN_ID: ${{ inputs.run_id }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          artifact_id=$(gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" \
+            --jq '.artifacts[] | select(.name == "Terminus-unsigned-ipa-and-verification") | .id' \
+            | head -n 1)
+          test -n "$artifact_id"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" \
+            > dist/artifact.zip
+          unzip -oq dist/artifact.zip -d dist/artifact
+          test -f dist/artifact/Terminus-unsigned.ipa
+          test -f dist/artifact/VERIFICATION.md
+          actual=$(sha256sum dist/artifact/Terminus-unsigned.ipa | awk '{print $1}')
+          echo "IPA SHA-256: $actual"
+          test "$actual" = "$EXPECTED_SHA256"
+          gh release upload "$TAG" \
+            dist/artifact/Terminus-unsigned.ipa \
+            dist/artifact/VERIFICATION.md \
+            --clobber
+          gh release view "$TAG" --json assets \
+            --jq '.assets[] | "\(.name) \(.size) bytes \(.digest // "")"'
