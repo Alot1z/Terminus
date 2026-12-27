@@ -6,15 +6,23 @@ on:
       tag:
         description: "Release tag"
         required: true
-        default: "v0.1.0-terminus"
+        default: "v0.1.1-terminus-verified"
       run_id:
         description: "Workflow run that uploaded the verified artifact"
         required: true
-        default: "52075312846"
+        default: "52083533800"
       expected_sha256:
         description: "Expected SHA-256 of Terminus-unsigned.ipa"
         required: true
-        default: "f7e2298984f7c6df1d50bfee9350bc884705ff51f029bca7a1da8453b7f2e07e"
+        default: "bb0e7252295ee0e18afb7e537b2912990df3d18d74bd76a5f7601f12c34294c0"
+      expected_commit:
+        description: "Source commit recorded by the verified run"
+        required: true
+        default: "8a45762df90fc53fa441642625150fcd4c6e111b"
+      source_ref:
+        description: "Ref that holds the hardened verifier and tests"
+        required: true
+        default: "main"
 
 permissions:
   contents: write
@@ -22,17 +30,41 @@ permissions:
 
 jobs:
   publish:
-    runs-on: ubuntu-latest
+    runs-on: xcode-27
     steps:
-      - name: Download verified artifact and attach IPA and report
+      - name: Checkout source at the verified run commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.expected_commit }}
+          fetch-depth: 0
+
+      - name: Fetch hardened verifier and tests and confirm app source match
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+          for path in scripts/verify_ipa.py tests/test_target_profile.m tests/audit_static.py; do
+            gh api "repos/${GITHUB_REPOSITORY}/contents/${path}?ref=${SOURCE_REF}" \
+              -H "Accept: application/vnd.github.raw" > "$path"
+          done
+          for path in src/main.m sources/krw/target_profile.m sources/krw/krw.m \
+                      sources/krw/krw_api.m sources/krw/transport.m; do
+            remote=$(gh api "repos/${GITHUB_REPOSITORY}/contents/${path}?ref=${SOURCE_REF}" \
+              -H "Accept: application/vnd.github.raw" | sha256sum | awk '{print $1}')
+            local=$(sha256sum "$path" | awk '{print $1}')
+            test "$remote" = "$local"
+          done
+          echo "APP_SOURCE_MATCHES_MAIN=1"
+
+      - name: Download verified artifact and check IPA SHA-256
+        env:
+          GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ inputs.run_id }}
           EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
         run: |
           set -euo pipefail
-          mkdir -p dist
+          mkdir -p dist/artifact
           artifact_id=$(gh api \
             "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" \
             --jq '.artifacts[] | select(.name == "Terminus-unsigned-ipa-and-verification") | .id' \
@@ -41,14 +73,131 @@ jobs:
           gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" \
             > dist/artifact.zip
           unzip -oq dist/artifact.zip -d dist/artifact
-          test -f dist/artifact/Terminus-unsigned.ipa
-          test -f dist/artifact/VERIFICATION.md
+          for file in Terminus-unsigned.ipa VERIFICATION.md Terminus-unsigned.ipa.sha256 \
+                      source-provenance.txt toolchain.txt; do
+            test -f "dist/artifact/${file}"
+          done
           actual=$(sha256sum dist/artifact/Terminus-unsigned.ipa | awk '{print $1}')
-          echo "IPA SHA-256: $actual"
+          echo "IPA_SHA256=$actual"
           test "$actual" = "$EXPECTED_SHA256"
+          while read -r hash rest; do
+            [ -n "$hash" ] || continue
+            test "$hash" = "$EXPECTED_SHA256"
+          done < dist/artifact/Terminus-unsigned.ipa.sha256
+          cp dist/artifact/VERIFICATION.md dist/artifact/VERIFICATION-run24-original.md
+          echo "SIDECAR_MATCH=1"
+
+      - name: Run host checks
+        run: |
+          set -euo pipefail
+          python3 tests/audit_static.py | tee dist/test-audit-static.txt
+          python3 demo/tests/audit_static.py | tee dist/test-demo-audit-static.txt
+          xcrun --sdk macosx clang -fobjc-arc -framework Foundation \
+            -I sources/krw tests/test_target_profile.m \
+            -o dist/test-target-profile
+          ./dist/test-target-profile | tee dist/test-target-profile.txt
+          python3 -m py_compile scripts/verify_ipa.py
+
+      - name: Re-verify the archived IPA with the hardened verifier
+        env:
+          VERIFY_SOURCE_COMMIT: ${{ inputs.expected_commit }}
+          VERIFY_WORKFLOW_RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_ipa.py \
+            dist/artifact/Terminus-unsigned.ipa \
+            dist/artifact/VERIFICATION.md \
+            dist/artifact/Terminus-unsigned.ipa.sha256 \
+            | tee dist/verify.log
+
+      - name: Validate report, IPA, run, commit and hash binding
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}" > dist/run.json
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          def kv(path):
+              values = {}
+              for line in Path(path).read_text().splitlines():
+                  if "=" in line:
+                      key, value = line.split("=", 1)
+                      values[key.strip()] = value.strip()
+              return values
+
+          report = Path("dist/artifact/VERIFICATION.md").read_text()
+          original = Path("dist/artifact/VERIFICATION-run24-original.md").read_text()
+          ipa_sha = hashlib.sha256(
+              Path("dist/artifact/Terminus-unsigned.ipa").read_bytes()).hexdigest()
+          run_id = os.environ["RUN_ID"]
+          expected_sha = os.environ["EXPECTED_SHA256"]
+          expected_commit = os.environ["EXPECTED_COMMIT"]
+          repository = os.environ["GITHUB_REPOSITORY"]
+
+          match = re.search(r"## Provenance tuple\s+```text\n(.*?)\n```", report, re.S)
+          assert match, "missing provenance tuple block in report"
+          tuple_values = {}
+          for line in match.group(1).splitlines():
+              if "=" in line:
+                  key, value = line.split("=", 1)
+                  tuple_values[key.strip()] = value.strip()
+          required = ("repository", "source_commit", "workflow_run_id",
+                      "runner_image", "runner_label", "xcode_version",
+                      "iphoneos_sdk", "ipa_sha256")
+          for key in required:
+              assert tuple_values.get(key), f"missing tuple key {key}"
+
+          run = json.loads(Path("dist/run.json").read_text())
+          assert run["id"] == int(run_id), (run["id"], run_id)
+          assert run["head_sha"] == expected_commit, (run["head_sha"], expected_commit)
+          assert run["status"] == "completed" and run["conclusion"] == "success", run["status"]
+          assert tuple_values["repository"] == repository, tuple_values["repository"]
+          assert tuple_values["source_commit"] == expected_commit, tuple_values["source_commit"]
+          assert tuple_values["workflow_run_id"] == run_id, tuple_values["workflow_run_id"]
+          assert tuple_values["ipa_sha256"] == ipa_sha == expected_sha, ipa_sha
+
+          sidecar_hashes = [line.split()[0]
+                            for line in Path("dist/artifact/Terminus-unsigned.ipa.sha256")
+                            .read_text().splitlines() if line.split()]
+          assert sidecar_hashes and all(value == ipa_sha for value in sidecar_hashes), sidecar_hashes
+
+          provenance = kv("dist/artifact/source-provenance.txt")
+          toolchain = kv("dist/artifact/toolchain.txt")
+          assert provenance["checkout_commit"] == tuple_values["source_commit"]
+          assert f"/actions/runs/{run_id}" in provenance["workflow_run"]
+          for key in ("runner_image", "runner_label", "xcode_version", "iphoneos_sdk"):
+              assert tuple_values[key] == toolchain[key], (key, tuple_values[key], toolchain[key])
+
+          assert "## Result\n\nPASS" in report, "report result is not PASS"
+          assert "## Result\n\nPASS" in original, "original report result is not PASS"
+          assert ipa_sha in original, "original report IPA hash mismatch"
+          assert expected_commit in original, "original report commit mismatch"
+          assert run_id in original, "original report run id mismatch"
+          print("BINDING_OK=1")
+          for key in required:
+              print(f"{key}={tuple_values[key]}")
+          PY
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
           gh release upload "$TAG" \
             dist/artifact/Terminus-unsigned.ipa \
             dist/artifact/VERIFICATION.md \
+            dist/artifact/Terminus-unsigned.ipa.sha256 \
+            dist/artifact/VERIFICATION-run24-original.md \
             -R "$GITHUB_REPOSITORY" \
             --clobber
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets \
