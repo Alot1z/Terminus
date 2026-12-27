@@ -30,7 +30,7 @@ permissions:
 
 jobs:
   publish:
-    runs-on: xcode-27
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout source at the verified run commit
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -74,9 +74,13 @@ jobs:
             > dist/artifact.zip
           unzip -oq dist/artifact.zip -d dist/artifact
           for file in Terminus-unsigned.ipa VERIFICATION.md Terminus-unsigned.ipa.sha256 \
-                      source-provenance.txt toolchain.txt; do
+                      source-provenance.txt toolchain.txt test-target-profile.txt; do
             test -f "dist/artifact/${file}"
           done
+          grep -Fx "PASS: 8 supported pairs resolve, iPhone16,1 is absent, unknown pairs return unsupported" \
+            dist/artifact/test-target-profile.txt
+          grep -Fx "UNKNOWN_PAIR iPhone16,1/27.0.1 -> profile=NULL name=unsupported" \
+            dist/artifact/test-target-profile.txt
           actual=$(sha256sum dist/artifact/Terminus-unsigned.ipa | awk '{print $1}')
           echo "IPA_SHA256=$actual"
           test "$actual" = "$EXPECTED_SHA256"
@@ -87,16 +91,13 @@ jobs:
           cp dist/artifact/VERIFICATION.md dist/artifact/VERIFICATION-run24-original.md
           echo "SIDECAR_MATCH=1"
 
-      - name: Run host checks
+      - name: Run Linux host checks
         run: |
           set -euo pipefail
           python3 tests/audit_static.py | tee dist/test-audit-static.txt
           python3 demo/tests/audit_static.py | tee dist/test-demo-audit-static.txt
-          xcrun --sdk macosx clang -fobjc-arc -framework Foundation \
-            -I sources/krw tests/test_target_profile.m \
-            -o dist/test-target-profile
-          ./dist/test-target-profile | tee dist/test-target-profile.txt
           python3 -m py_compile scripts/verify_ipa.py
+          echo "HOST_TEST_EVIDENCE_SOURCE=run-artifact:test-target-profile.txt"
 
       - name: Re-verify the archived IPA with the hardened verifier
         env:
@@ -182,6 +183,11 @@ jobs:
           assert ipa_sha in original, "original report IPA hash mismatch"
           assert expected_commit in original, "original report commit mismatch"
           assert run_id in original, "original report run id mismatch"
+
+          evidence_lines = Path("dist/artifact/test-target-profile.txt").read_text().splitlines()
+          assert "PASS: 8 supported pairs resolve, iPhone16,1 is absent, unknown pairs return unsupported" in evidence_lines, evidence_lines
+          assert "UNKNOWN_PAIR iPhone16,1/27.0.1 -> profile=NULL name=unsupported" in evidence_lines, evidence_lines
+          print("HOST_TEST_EVIDENCE_OK=1")
           print("BINDING_OK=1")
           for key in required:
               print(f"{key}={tuple_values[key]}")
@@ -198,6 +204,7 @@ jobs:
             dist/artifact/VERIFICATION.md \
             dist/artifact/Terminus-unsigned.ipa.sha256 \
             dist/artifact/VERIFICATION-run24-original.md \
+            dist/artifact/test-target-profile.txt \
             -R "$GITHUB_REPOSITORY" \
             --clobber
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets \
