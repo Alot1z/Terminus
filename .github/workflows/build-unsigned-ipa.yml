@@ -110,10 +110,17 @@ jobs:
           ])
           print("profile_pairs=" + ",".join(pairs))
           print("count=" + str(len(pairs)))
-          print("iphone16,1_present=" + str(any(p.lower().startswith("iphone16,1/") for p in pairs)))
+          iphone16_present = any(p.lower().startswith("iphone16,1/") for p in pairs)
+          print("iphone16,1_present=" + str(iphone16_present))
           assert pairs == expected, (pairs, expected)
+          assert len(pairs) == 8, len(pairs)
+          assert not iphone16_present, "iPhone16,1 must never be a supported pair"
           print("PASS")
           PY
+          xcrun --sdk macosx clang -fobjc-arc -framework Foundation \
+            -I sources/krw tests/test_target_profile.m \
+            -o build/test-target-profile
+          ./build/test-target-profile | tee build/artifacts/test-target-profile.txt
           python3 -m py_compile scripts/verify_ipa.py
           echo "PASS" | tee build/artifacts/test-compile.txt
 
@@ -152,6 +159,8 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
+          sha256sum build/artifacts/Terminus-unsigned.ipa \
+            > build/artifacts/Terminus-unsigned.ipa.sha256
           python3 scripts/verify_ipa.py \
             build/artifacts/Terminus-unsigned.ipa \
             build/artifacts/VERIFICATION.md \
