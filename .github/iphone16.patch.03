@@ -1,0 +1,80 @@
+ }
+ 
+-// Display-only copy of the eight exact device/build pairs in
+-// sources/krw/target_profile.m at upstream commit
+-// b5756377e387df3cd8c91cf848fa032ff838de3f. The kernel code uses its own
+-// table; this copy only drives the diagnostic screen.
++// Display-only copy of the nine exact device/build pairs in
++// sources/krw/target_profile.m. The kernel code uses its own table; this copy
++// only drives the diagnostic screen.
+ static NSString *const kSupportedTargets[] = {
++    @"iPhone16,1/24A446",
+     @"iPad16,1/24B156",
+     @"iPhone12,1/24B156",
+     @"iPhone12,3/24B156",
+@@ -70,7 +70,7 @@
+         return [NSString stringWithFormat:@"%@/%@ is in the exact target table", model, build];
+     }
+     return [NSString stringWithFormat:
+-        @"%@/%@ is NOT in the exact target table (8 supported pairs)", model, build];
++        @"%@/%@ is NOT in the exact target table (9 supported pairs)", model, build];
+ }
+ 
+ @interface TerminusViewController : UIViewController
+--- a/tests/audit_static.py
++++ b/tests/audit_static.py
+@@ -29,6 +29,7 @@
+ 
+     profiles = read(KRW / "target_profile.m")
+     for machine, build in (
++        ("iPhone16,1", "24A446"),
+         ("iPad16,1", "24B156"),
+         ("iPhone12,1", "24B156"),
+         ("iPhone12,3", "24B156"),
+@@ -41,9 +42,9 @@
+         assert f'"{machine}"' in profiles
+         assert f'"{build}"' in profiles
+ 
+-    assert "iPhone16,1" not in profiles.lower()
+-    assert profiles.count(".machine = ") == 8
+-    assert profiles.count(".build = ") == 8
++    assert profiles.count('"iPhone16,1"') == 1
++    assert profiles.count(".machine = ") == 9
++    assert profiles.count(".build = ") == 9
+ 
+     public = read(KRW / "krw.h")
+     private = read(KRW / "krw_internal.h")
+@@ -51,7 +52,7 @@
+     api = read(KRW / "krw_api.m")
+     assert "@interface KRWContext" not in public
+     assert "@interface KRWContext" in private
+-    assert "iPhone16,1" not in app.lower()
++    assert app.count('@"iPhone16,1/24A446"') == 1
+     assert app.count('@"iPad16,1/24B156"') == 1
+     assert app.count('@"iPhone19,4/24C65"') == 1
+     assert 'setTitle:@"RUN TESTS"' in app
+@@ -91,6 +92,13 @@
+     assert api.index("[gContext initializeWithError:&error]") < api.index(
+         "openStableSocketCarrierWithError")
+     assert "KRWTargetProfileFind(machine, build)" in engine
++    assert "static BOOL ProfileAcceptsCompletedModelLoad" in engine
++    assert 'strcmp(profile->machine, "iPhone16,1") == 0' in engine
++    assert 'strcmp(profile->build, "24A446") == 0' in engine
++    assert "retargetableH18Seed" in engine
++    kaslr = read(ROOT / "sources" / "kaslr" / "kaslr_slide.c")
++    assert 'strcmp(machine, "iPhone16,1") == 0' in kaslr
++    assert "sq_app_margin = 1536ull << 20" in kaslr
+     readme = read(ROOT / "readme.md")
+     assert "- (BOOL)prefersBulkProof" in engine
+     assert "return UsesH12NativeReadCarrier(_profile);" in engine
+--- a/tests/test_target_profile.m
++++ b/tests/test_target_profile.m
+@@ -5,12 +5,12 @@
+ //     tests/test_target_profile.m -o build/test-target-profile
+ //
+ // Run from the repository root. This test runs KRWTargetProfileFind, the
+-// lookup the app calls in sources/krw/krw.m. It checks that all 8 supported
+-// pairs resolve, that iPhone16,1 never appears, that unknown or malformed
+-// identifiers return the documented unsupported result (NULL profile and
+-// name "unsupported"), and that the source guard returns before template
+-// loading and transport start. It does not prove runtime behaviour on a
