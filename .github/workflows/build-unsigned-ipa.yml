@@ -208,7 +208,7 @@ jobs:
             build/artifacts/VERIFICATION.md
             build/artifacts/Terminus-unsigned.ipa.sha256
             build/artifacts/LICENSE.txt
-            build/artifacts/LICENSE-Libgrabkernel2.txt
+            build/artifacts/LICENSE-libgrabkernel2.txt
             build/artifacts/LICENSE-partial.txt
             build/artifacts/MODIFICATIONS.md
             build/artifacts/verify.log
