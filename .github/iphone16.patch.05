@@ -1,0 +1,79 @@
++                      [NSString stringWithFormat:@"iPhone16,1/%@ is not unsupported", build]);
++            }
+         }
+ 
+         // Required failure-case groups.
+@@ -207,7 +221,7 @@
+                           @"malformed_target_information", @"suffix_injection", guardOrder);
+ 
+         if (gFailures == 0) {
+-            printf("PASS: 8 supported pairs resolve, iPhone16,1 is absent, "
++            printf("PASS: 9 supported pairs resolve, iPhone16,1/24A446 is accepted, "
+                    "unknown pairs return unsupported\n");
+             printf("UNKNOWN_PAIR iPhone16,1/27.0.1 -> profile=NULL name=%s\n",
+                    KRWTargetProfileName(NULL).UTF8String);
+--- a/scripts/verify_ipa.py
++++ b/scripts/verify_ipa.py
+@@ -31,6 +31,7 @@
+     "zero_h18_template.hwx": "c12e9328a4a7a0c16a402ad9a9706ba77c3a480853ebaab8f4db116c8747b83d",
+ }
+ EXPECTED_TARGETS = [
++    "iPhone16,1/24A446",
+     "iPad16,1/24B156",
+     "iPhone12,1/24B156",
+     "iPhone12,3/24B156",
+@@ -40,7 +41,7 @@
+     "iPhone19,4/24C65",
+ ]
+-FORBIDDEN_TARGET_MACHINE = "iPhone16,1"
++ALLOWED_IPHONE16_TARGET = "iPhone16,1/24A446"
+ REQUIRED_BUNDLE_ID = "com.0xjohnny.Terminus"
+ REQUIRED_MINIMUM_OS = "27.0"
+ ALLOWED_RUNNER_LABELS = ("xcode-27", "xcode-27-xlarge")
+@@ -482,7 +483,7 @@
+         "OS build:",
+         "Target table:",
+         "Initialization:",
+-        "8 supported pairs",
++        "9 supported pairs",
+     ]
+     add(f"## Diagnostic screen markers in `{binary_name}`")
+     add("")
+@@ -521,27 +522,26 @@
+                 f"unsupported-target marker missing from {binary_name}: {marker}")
+     add("")
+ 
+-    add(f"## Target profile table and {FORBIDDEN_TARGET_MACHINE} guard")
++    add("## Target profile table and iPhone16,1 guard")
+     add("")
+-    if any(p.lower().startswith(FORBIDDEN_TARGET_MACHINE.lower() + "/")
+-           for p in EXPECTED_TARGETS):
++    if ALLOWED_IPHONE16_TARGET not in EXPECTED_TARGETS:
+         failures.append(
+-            f"{FORBIDDEN_TARGET_MACHINE} is present in the expected pair list")
++            f"{ALLOWED_IPHONE16_TARGET} is absent from the expected pair list")
+     repo_root = Path(__file__).resolve().parents[1]
+     profile_src = repo_root / "sources" / "krw" / "target_profile.m"
+     app_src = repo_root / "src" / "main.m"
+-    forbidden = FORBIDDEN_TARGET_MACHINE.lower()
+     for label, path in (("target_profile.m", profile_src), ("main.m", app_src)):
+         if not path.is_file():
+             failures.append(f"missing source file for guard: {label}")
+             add(f"- `{label}`: MISSING")
+             continue
+         source_text = path.read_text()
+-        if forbidden in source_text.lower():
+-            failures.append(f"{FORBIDDEN_TARGET_MACHINE} appears in source file {label}")
+-            add(f"- `{label}` contains `{FORBIDDEN_TARGET_MACHINE}`: FAIL")
++        if ALLOWED_IPHONE16_TARGET not in source_text:
++            failures.append(
++                f"{ALLOWED_IPHONE16_TARGET} missing from source file {label}")
++            add(f"- `{label}` contains `{ALLOWED_IPHONE16_TARGET}`: FAIL")
+         else:
+-            add(f"- `{label}` has no `{FORBIDDEN_TARGET_MACHINE}`: pass")
++            add(f"- `{label}` contains `{ALLOWED_IPHONE16_TARGET}`: pass")
+     if profile_src.is_file():
+         source_text = profile_src.read_text()
+         machines = re.findall(r'\.machine = "([^"]+)"', source_text)
+@@ -549,18 +549,20 @@
+         pairs = [f"{machine}/{build}" for machine, build in zip(machines, builds)]
