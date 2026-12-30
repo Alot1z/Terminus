@@ -1,0 +1,80 @@
+         add(f"- Source profile pairs ({len(pairs)}): "
+             + ", ".join(f"`{pair}`" for pair in pairs))
+-        if len(machines) != len(builds) or len(pairs) != 8:
++        if len(machines) != len(builds) or len(pairs) != len(EXPECTED_TARGETS):
+             failures.append(
+-                f"source profile table must have exactly 8 machine/build pairs: "
+-                f"{len(machines)} machines, {len(builds)} builds")
++                f"source profile table must have exactly {len(EXPECTED_TARGETS)} "
++                f"machine/build pairs: {len(machines)} machines, {len(builds)} builds")
+         if sorted(pairs) != sorted(EXPECTED_TARGETS):
+             failures.append(
+-                f"source profile table differs from expected 8 pairs: {pairs}")
++                f"source profile table differs from expected {len(EXPECTED_TARGETS)} "
++                f"pairs: {pairs}")
+         bad_pairs = [pair for pair in pairs
+-                     if pair.lower().startswith(forbidden + "/")]
++                     if pair.lower().startswith("iphone16,1/") and
++                     pair != ALLOWED_IPHONE16_TARGET]
+         if bad_pairs:
+             failures.append(
+-                f"{FORBIDDEN_TARGET_MACHINE} appears in supported pairs: {bad_pairs}")
++                f"unexpected iPhone16,1 profile pairs: {bad_pairs}")
+     if app_src.is_file():
+         app_text = app_src.read_text()
+         block = app_text.split("static NSString *const kSupportedTargets[] = {", 1)
+@@ -571,27 +573,38 @@
+             app_pairs = re.findall(r'@"([^"]+)"', body)
+             add(f"- Display target pairs ({len(app_pairs)}): "
+                 + ", ".join(f"`{pair}`" for pair in app_pairs))
+-            if sorted(app_pairs) != sorted(EXPECTED_TARGETS) or len(app_pairs) != 8:
++            if (sorted(app_pairs) != sorted(EXPECTED_TARGETS) or
++                    len(app_pairs) != len(EXPECTED_TARGETS)):
+                 failures.append(
+-                    f"display target table must match the 8 expected pairs: {app_pairs}")
++                    f"display target table must match the {len(EXPECTED_TARGETS)} "
++                    f"expected pairs: {app_pairs}")
+             bad_display = [pair for pair in app_pairs
+-                           if pair.lower().startswith(forbidden + "/")]
++                           if pair.lower().startswith("iphone16,1/") and
++                           pair != ALLOWED_IPHONE16_TARGET]
+             if bad_display:
+                 failures.append(
+-                    f"{FORBIDDEN_TARGET_MACHINE} appears in display pairs: {bad_display}")
+-    guard_hits = []
+-    for label, encoding in (("UTF-8", "utf-8"), ("UTF-16LE", "utf-16-le")):
+-        offset = blob.lower().find(forbidden.encode(encoding))
+-        if offset >= 0:
+-            guard_hits.append(f"{label} at byte {offset}")
+-    if guard_hits:
++                    f"unexpected iPhone16,1 display pairs: {bad_display}")
++    allowed_hits = find_encodings(blob, ALLOWED_IPHONE16_TARGET)
++    if not allowed_hits:
++        failures.append(
++            f"{ALLOWED_IPHONE16_TARGET} is missing from executable")
++        add(f"- `{binary_name}` contains `{ALLOWED_IPHONE16_TARGET}`: MISSING")
++    else:
++        where = ", ".join(f"{enc} at byte {off}" for enc, off in allowed_hits)
++        add(f"- `{binary_name}` contains `{ALLOWED_IPHONE16_TARGET}`: pass ({where})")
++    other_iphone16 = [pair for pair in (
++        "iPhone16,1/24B156",
++        "iPhone16,1/24A94425",
++        "iPhone16,1/24C65",
++        "iPhone16,1/27.0.1",
++    ) if find_encodings(blob, pair)]
++    if other_iphone16:
+         failures.append(
+-            f"{FORBIDDEN_TARGET_MACHINE} appears in executable: {', '.join(guard_hits)}")
+-        add(f"- `{binary_name}` contains `{FORBIDDEN_TARGET_MACHINE}`: "
+-            f"FAIL ({', '.join(guard_hits)})")
++            f"unexpected iPhone16,1 pairs appear in executable: {', '.join(other_iphone16)}")
++        add(f"- `{binary_name}` unexpected iPhone16,1 pairs: FAIL "
++            f"({', '.join(other_iphone16)})")
+     else:
+-        add(f"- `{binary_name}` does not contain `{FORBIDDEN_TARGET_MACHINE}` "
+-            "in UTF-8 or UTF-16LE: pass")
++        add(f"- `{binary_name}` contains no other iPhone16,1 pairs: pass")
+     add("")
+ 
+     add("## Notes")
+--- /dev/null
