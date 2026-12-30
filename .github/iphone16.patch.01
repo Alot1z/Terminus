@@ -1,0 +1,80 @@
+             Hex64(address), Hex64(value),
+-            h18Completed ? @"loaded" : @"post-store-reject",
++            completed ? @"loaded" : @"post-store-reject",
+             ElapsedMilliseconds(operationStart)]];
+     }
+     return YES;
+@@ -3172,7 +3192,8 @@
+         _profile->zeroMapCount == 2 && result &&
+         !result.exceptionRaised && result.loaded && result.programHandle != 0 &&
+         result.numInputs == 16 && result.numOutputs == 2 && !result.loadError;
+-    if (!result || (!h18Completed &&
++    BOOL completed = h18Completed || [self acceptsCompletedModelLoad:result];
++    if (!result || (!completed &&
+         ![self expectedFailResult:result op:@"write64_exact" error:error])) {
+         _exactScratchReady = NO;
+         if (!result && error && !*error) {
+@@ -3184,7 +3205,7 @@
+     [self emit:[NSString stringWithFormat:
+         @"write64_exact PASS target=%@ value=%@ transport=%@ transient_target_zero=0 controls_ms=%llu carrier_ms=%llu total_ms=%llu",
+         Hex64(address), Hex64(value),
+-        h18Completed ? @"loaded" : @"post-store-reject", controlsMs, carrierMs,
++        completed ? @"loaded" : @"post-store-reject", controlsMs, carrierMs,
+         ElapsedMilliseconds(exactStart)]];
+     // Every direct exact invocation borrows the read graph's aux/envelope
+     // links for its descriptor vector. Force the next read to republish the
+--- a/sources/krw/target_profile.m
++++ b/sources/krw/target_profile.m
+@@ -6,6 +6,68 @@
+ // the app never guesses kernel addresses on an unknown target.
+ static const KRWTargetProfile kProfiles[] = {
+     {
++        // iPhone 15 Pro (A17 Pro, AppleH16ANEInterface) on 27.0.1. The exact
++        // 24A446 kernelcache is shared with iPhone16,2/24A446 and uses H18
++        // carrier geometry with the A17 HWX subtype 7.
++        .identifier = "iphone16,1-24A446",
++        .machine = "iPhone16,1",
++        .build = "24A446",
++        .capabilities = KRWCapabilityBootKCRead |
++            KRWCapabilityBootKCWrite |
++            KRWCapabilityUnalignedBufferIO |
++            KRWCapabilityExactRelayRestore |
++            KRWCapabilityArbitraryMappedRead |
++            KRWCapabilityArbitraryMappedWrite |
++            KRWCapabilityCrossQwordIO |
++            KRWCapabilityCrossPageIO |
++            KRWCapabilityNeighborPreserving |
++            KRWCapabilityTransientZeroWrite |
++            KRWCapabilityPersistentLifecycle,
++        .staticKernelBase = 0xfffffff00700c000ULL,
++        .imageSize = 0x44dc000ULL,
++        .traceRingBase = 0xfffffff00b4a6520ULL,
++        .traceRingCounter = 0xfffffff00b4be520ULL,
++        .scratchBase = 0xfffffff00b4bb520ULL,
++        .scratchSize = 0x3000ULL,
++        .textExecBase = 0xfffffff00a78c000ULL,
++        .textExecProbeSize = 0x100000ULL,
++        .hostVMInfo64ControlBase = 0xfffffff00b2dc0f0ULL,
++        .hostVMInfo64DataBase = 0xfffffff00b36a650ULL,
++        .hostVMInfo64Size = 0x1a0,
++        .bulkReadControlBase = 0xfffffff00b2dc1e0ULL,
++        .bulkReadDataBase = 0xfffffff00b36a8ecULL,
++        .bulkReadFlavor = 3,
++        .bulkReadCount = 4,
++        .bulkReadAckControlBase = 0xfffffff00b2dc118ULL,
++        .bulkReadAckDataBase = 0xfffffff00b36a7f0ULL,
++        .bulkReadAckFlavor = 5,
++        .bulkReadAckCount = 12,
++        .readPostObjectLinkOffset = 0x2710,
++        .readSinkLowPlane = 237,
++        .readSinkHighPlane = 238,
++        .hwxCPUSubtype = 7,
++        .readTemplate = "read_template",
++        .readTemplateSize = 65536,
++        .readTemplateSHA256 =
++            "40105d616b233d7cc629b5ab58f213d419ae00c2840d3d5771ce337b08cb1e24",
++        .writeTemplate = "write_max_template",
++        .writeTemplateSize = 81920,
++        .writeTemplateSHA256 =
++            "e42142a4703dc6f575eda8ce3b3044a77a4b35b51b22a731455c3585d188e280",
++        .writeLowPlane = 93,

@@ -1,0 +1,80 @@
+--- a/sources/krw/krw.m
++++ b/sources/krw/krw.m
+@@ -242,6 +242,14 @@
+         (profile->capabilities & KRWCapabilityTransientZeroWrite) != 0;
+ }
+ 
++static BOOL ProfileAcceptsCompletedModelLoad(const KRWTargetProfile *profile) {
++    return profile && profile->machine && profile->build &&
++        (strcmp(profile->machine, "iPhone16,1") == 0 ||
++         strcmp(profile->machine, "iPhone16,2") == 0) &&
++        strcmp(profile->build, "24A446") == 0 &&
++        profile->zeroMapCount == 2;
++}
++
+ static NSString *ComposedExactWriteRoute(const KRWTargetProfile *profile) {
+     return profile && profile->zeroMapCount == 2 ?
+         @"h18_zero_max" : @"h12_zero_max";
+@@ -893,6 +901,7 @@
+ - (BOOL)zero64AtAddress:(uint64_t)address
+              loadResult:(KRWModelLoadResult * _Nullable * _Nullable)loadResult
+                   error:(NSError **)error;
++- (BOOL)acceptsCompletedModelLoad:(KRWModelLoadResult *)result;
+ - (BOOL)bootstrapWrite64AtAddress:(uint64_t)address
+                             value:(uint64_t)value
+                             error:(NSError **)error;
+@@ -1184,9 +1193,12 @@
+         return nil;
+     }
+     uint32_t sourceSubtype = Read32(data, 8);
++    BOOL retargetableH18Seed =
++        sourceSubtype == 11 && [name isEqualToString:@"zero_h18_template"];
+     if (Read32(data, 0) != 0xbeefface || Read32(data, 4) != 0x80 ||
+         !_profile->hwxCPUSubtype ||
+-        (sourceSubtype != 7 && sourceSubtype != _profile->hwxCPUSubtype)) {
++        (sourceSubtype != 7 && sourceSubtype != _profile->hwxCPUSubtype &&
++         !retargetableH18Seed)) {
+         [self fail:[NSString stringWithFormat:@"template %@ header mismatch", name]
+               code:10 error:error];
+         return nil;
+@@ -2287,6 +2299,12 @@
+     return YES;
+ }
+ 
++- (BOOL)acceptsCompletedModelLoad:(KRWModelLoadResult *)result {
++    return ProfileAcceptsCompletedModelLoad(_profile) && result &&
++        !result.exceptionRaised && result.loaded &&
++        result.programHandle != 0 && !result.loadError;
++}
++
+ - (BOOL)expectedFailResult:(KRWModelLoadResult *)result
+                         op:(NSString *)op
+                      error:(NSError **)error {
+@@ -2469,12 +2487,13 @@
+         _profile->zeroMapCount == 1 && !result.exceptionRaised &&
+         result.loaded && result.programHandle != 0 &&
+         result.numInputs == 8 && result.numOutputs == 1 && !result.loadError;
+-    if (!h12Completed &&
++    BOOL completed = h12Completed || [self acceptsCompletedModelLoad:result];
++    if (!completed &&
+         ![self expectedFailResult:result op:@"zero64" error:error]) return NO;
+     if (loadResult) *loadResult = result;
+     [self emit:[NSString stringWithFormat:
+         @"zero64 issued target=%@ transport=%@ elapsed_ms=%llu",
+-        Hex64(address), h12Completed ? @"loaded" : @"post-store-reject",
++        Hex64(address), completed ? @"loaded" : @"post-store-reject",
+         ElapsedMilliseconds(operationStart)]];
+     return YES;
+ }
+@@ -2562,14 +2581,15 @@
+     BOOL h18Completed = _profile->zeroMapCount == 2 &&
+         !result.exceptionRaised && result.loaded && result.programHandle != 0 &&
+         result.numInputs == 7 && result.numOutputs == 1;
+-    if (!h18Completed &&
++    BOOL completed = h18Completed || [self acceptsCompletedModelLoad:result];
++    if (!completed &&
+         ![self expectedFailResult:result op:@"write64_max" error:error]) return NO;
+     if (loadResult) *loadResult = result;
+     if (!_suppressLogging) {
+         [self emit:[NSString stringWithFormat:
+             @"write64_max issued target=%@ value=%@ transport=%@ elapsed_ms=%llu",
