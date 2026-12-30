@@ -17,6 +17,7 @@ jobs:
       - name: Apply patch and commit
         run: |
           set -euo pipefail
+          cat .github/iphone16.patch.[0-9][0-9] > .github/iphone16.patch
           git apply --check .github/iphone16.patch
           git apply .github/iphone16.patch
           python3 tests/audit_static.py
