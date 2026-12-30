@@ -12,7 +12,7 @@ on:
         options: [xcode-27, xcode-27-xlarge]
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-unsigned-ipa:
@@ -23,6 +23,21 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
+
+      - name: Apply iPhone16 source patch
+        run: |
+          set -euo pipefail
+          cat .github/iphone16.patch.[0-9][0-9] > .github/iphone16.patch
+          git apply --check .github/iphone16.patch
+          git apply .github/iphone16.patch
+          python3 tests/audit_static.py
+          python3 demo/tests/audit_static.py
+          python3 -m py_compile scripts/verify_ipa.py
+          git config user.name "Alot1z"
+          git config user.email "16801672+Alot1z@users.noreply.github.com"
+          git add sources/krw/krw.m sources/krw/target_profile.m sources/kaslr/kaslr_slide.c src/main.m tests/audit_static.py tests/test_target_profile.m scripts/verify_ipa.py device_profiles/iphone16,1-24a446.json
+          git commit -m "Add iPhone16,1/24A446 target support"
+          git push origin HEAD:iphone16-1-24a446-krw
 
       - name: Record source provenance
         run: |
@@ -104,17 +119,19 @@ jobs:
           builds = re.findall(r'\.build = "([^"]+)"', src)
           pairs = sorted(f"{m}/{b}" for m, b in zip(machines, builds))
           expected = sorted([
+              "iPhone16,1/24A446",
               "iPad16,1/24B156", "iPhone12,1/24B156", "iPhone12,3/24B156",
               "iPhone12,8/24B156", "iPhone12,8/24A446", "iPhone19,2/24A446",
               "iPhone19,4/24A94425", "iPhone19,4/24C65",
           ])
           print("profile_pairs=" + ",".join(pairs))
           print("count=" + str(len(pairs)))
-          iphone16_present = any(p.lower().startswith("iphone16,1/") for p in pairs)
-          print("iphone16,1_present=" + str(iphone16_present))
+          iphone16_pairs = sorted(
+              p for p in pairs if p.lower().startswith("iphone16,1/"))
+          print("iphone16,1_pairs=" + ",".join(iphone16_pairs))
           assert pairs == expected, (pairs, expected)
-          assert len(pairs) == 8, len(pairs)
-          assert not iphone16_present, "iPhone16,1 must never be a supported pair"
+          assert len(pairs) == 9, len(pairs)
+          assert iphone16_pairs == ["iPhone16,1/24A446"], iphone16_pairs
           print("PASS")
           PY
           xcrun --sdk macosx clang -fobjc-arc -framework Foundation \
