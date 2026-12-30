@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-unsigned-ipa:
-    runs-on: ${{ inputs.runner_label || 'xcode-27' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - name: Checkout source
