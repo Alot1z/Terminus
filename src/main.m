@@ -37,7 +37,7 @@ static NSString *SystemValue(const char *name)
     return [NSString stringWithUTF8String:bytes];
 }
 
-// Display-only copy of the exact device/build pairs in
+// Display-only copy of the eight exact device/build pairs in
 // sources/krw/target_profile.m at upstream commit
 // b5756377e387df3cd8c91cf848fa032ff838de3f. The kernel code uses its own
 // table; this copy only drives the diagnostic screen.
@@ -50,7 +50,6 @@ static NSString *const kSupportedTargets[] = {
     @"iPhone19,2/24A446",
     @"iPhone19,4/24A94425",
     @"iPhone19,4/24C65",
-    @"iPhone16,1/24A446",
 };
 
 static BOOL TargetMatchesProfileTable(NSString *model, NSString *build)
@@ -71,8 +70,7 @@ static NSString *TargetTableSummary(NSString *model, NSString *build)
         return [NSString stringWithFormat:@"%@/%@ is in the exact target table", model, build];
     }
     return [NSString stringWithFormat:
-        @"%@/%@ is NOT in the exact target table (%zu supported pairs)", model, build,
-        sizeof(kSupportedTargets) / sizeof(kSupportedTargets[0])];
+        @"%@/%@ is NOT in the exact target table (8 supported pairs)", model, build];
 }
 
 @interface TerminusViewController : UIViewController
